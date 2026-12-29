@@ -1,0 +1,129 @@
+name: Camera Testing Development
+
+# Chỉ chạy tay để không bào quota khi push. Android build xong sẽ đăng
+# prerelease vào GitHub Releases của hngduongg/Camera-Testing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: camera-testing-development-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android-development:
+    name: Android Development
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Build Android development theo ABI kèm universal
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --split-per-abi --target-platform android-arm,android-arm64,android-x64
+          flutter build apk --debug --target-platform android-arm,android-arm64,android-x64
+          mkdir -p release-assets
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-debug.apk release-assets/Camera-Testing-development-armeabi-v7a.apk
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk release-assets/Camera-Testing-development-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-x86_64-debug.apk release-assets/Camera-Testing-development-x86_64.apk
+          cp build/app/outputs/flutter-apk/app-debug.apk release-assets/Camera-Testing-development-universal.apk
+          find release-assets -name 'mapping.txt' -delete
+          test "$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          ls -lh release-assets
+      - name: Upload artifact Android development
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-testing-android-development
+          path: release-assets/*.apk
+          if-no-files-found: error
+
+  ios-development:
+    name: iOS Development
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter precache --ios
+
+      - name: Build iOS simulator debug không ký
+        run: flutter build ios --debug --simulator --no-codesign
+      - name: Đóng gói Runner.app simulator
+        run: |
+          mkdir -p release-assets
+          ditto -c -k --sequesterRsrc --keepParent build/ios/iphonesimulator/Runner.app release-assets/Camera-Testing-development-simulator.zip
+      - name: Upload artifact iOS development simulator
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-testing-ios-development
+          path: release-assets/Camera-Testing-development-simulator.zip
+          if-no-files-found: error
+
+  release-development:
+    name: GitHub Release development
+    needs: [android-development, ios-development]
+    if: ${{ always() && needs.android-development.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout để đọc version
+        uses: actions/checkout@v4
+      - name: Tải APK Android development
+        uses: actions/download-artifact@v4
+        with:
+          name: camera-testing-android-development
+          path: release-assets
+      - name: Tải file iOS development nếu job iOS tạo được file thật
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: camera-testing-ios-development
+          path: release-assets
+      - name: Đăng prerelease development lên GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1)"
+          test -n "$version"
+          tag="v${version}-development"
+          find release-assets -name 'mapping.txt' -delete
+          test "$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          notes="Camera Testing $version (development). APK: armeabi-v7a, arm64-v8a, x86_64 và universal. Flutter không có engine Android x86 32-bit nên không có APK x86 giả. File iOS Camera-Testing-development-simulator.zip chỉ đính kèm khi job iOS tạo được file thật; thiếu credential iOS thì không giả file."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --prerelease --title "Camera Testing $version development" --notes "$notes"
+          else
+            gh release create "$tag" release-assets/* --prerelease --title "Camera Testing $version development" --notes "$notes"
+          fi

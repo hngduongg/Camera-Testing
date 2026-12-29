@@ -1,0 +1,183 @@
+name: Camera Testing Preview
+
+# Chỉ chạy tay để không bào quota khi push. Android build xong sẽ đăng
+# prerelease vào GitHub Releases của hngduongg/Camera-Testing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: camera-testing-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android-preview:
+    name: Android Preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Kiểm tra và nạp khoá ký test Android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.CAMERA_TESTING_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.CAMERA_TESTING_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CAMERA_TESTING_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CAMERA_TESTING_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "::error::Thiếu secret ký test $name; dừng preview, không ký debug thay thế."; exit 1; fi
+          done
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/camera-testing.keystore"
+          {
+            echo "CAMERA_TESTING_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/camera-testing.keystore"
+            echo "CAMERA_TESTING_ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "CAMERA_TESTING_ANDROID_KEY_ALIAS=$KEY_ALIAS"
+            echo "CAMERA_TESTING_ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+      - name: Build Android preview theo ABI kèm universal
+        run: |
+          set -euo pipefail
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64,android-x64
+          flutter build apk --release --target-platform android-arm,android-arm64,android-x64
+          mkdir -p release-assets
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-assets/Camera-Testing-preview-armeabi-v7a.apk
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/Camera-Testing-preview-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk release-assets/Camera-Testing-preview-x86_64.apk
+          cp build/app/outputs/flutter-apk/app-release.apk release-assets/Camera-Testing-preview-universal.apk
+          find release-assets -name 'mapping.txt' -delete
+          test "$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          ls -lh release-assets
+      - name: Upload artifact Android preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-testing-android-preview
+          path: release-assets/*.apk
+          if-no-files-found: error
+
+  ios-preview:
+    name: iOS Preview
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter precache --ios
+
+      - name: Kiểm tra và cài chứng chỉ/profile iOS preview
+        env:
+          CERT_BASE64: ${{ secrets.CAMERA_TESTING_IOS_PREVIEW_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CAMERA_TESTING_IOS_PREVIEW_CERTIFICATE_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.CAMERA_TESTING_IOS_PREVIEW_PROVISIONING_PROFILE_BASE64 }}
+          PROFILE_NAME: ${{ secrets.CAMERA_TESTING_IOS_PREVIEW_PROVISIONING_PROFILE_NAME }}
+          TEAM_ID: ${{ secrets.CAMERA_TESTING_IOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in CERT_BASE64 CERT_PASSWORD PROFILE_BASE64 PROFILE_NAME TEAM_ID; do
+            if [ -z "${!name:-}" ]; then echo "::error::Thiếu secret iOS $name; dừng preview, không giả IPA."; exit 1; fi
+          done
+          printf '%s' "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/camera-testing-ios.p12"
+          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/camera-testing-ios.mobileprovision"
+          security create-keychain -p camera-testing-ci "$RUNNER_TEMP/camera-testing-ci.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/camera-testing-ci.keychain-db"
+          security unlock-keychain -p camera-testing-ci "$RUNNER_TEMP/camera-testing-ci.keychain-db"
+          security import "$RUNNER_TEMP/camera-testing-ios.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$RUNNER_TEMP/camera-testing-ci.keychain-db"
+          security list-keychain -d user -s "$RUNNER_TEMP/camera-testing-ci.keychain-db" login.keychain-db
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_UUID=$(security cms -D -i "$RUNNER_TEMP/camera-testing-ios.mobileprovision" | plutil -extract UUID raw -)
+          cp "$RUNNER_TEMP/camera-testing-ios.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>ad-hoc</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.dart.camera.testing</key><string>$PROFILE_NAME</string>
+            </dict>
+          </dict></plist>
+          PLIST
+      - name: Build IPA preview
+        run: |
+          set -euo pipefail
+          flutter build ipa --release --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
+          mkdir -p release-assets
+          ipa="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+          test -n "$ipa"
+          cp "$ipa" release-assets/Camera-Testing-preview.ipa
+      - name: Upload artifact iOS preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-testing-ios-preview
+          path: release-assets/Camera-Testing-preview.ipa
+          if-no-files-found: error
+
+  release-preview:
+    name: GitHub Release preview
+    needs: [android-preview, ios-preview]
+    if: ${{ always() && needs.android-preview.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout để đọc version
+        uses: actions/checkout@v4
+      - name: Tải APK Android preview
+        uses: actions/download-artifact@v4
+        with:
+          name: camera-testing-android-preview
+          path: release-assets
+      - name: Tải file iOS preview nếu job iOS tạo được file thật
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: camera-testing-ios-preview
+          path: release-assets
+      - name: Đăng prerelease preview lên GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1)"
+          test -n "$version"
+          tag="v${version}-preview"
+          find release-assets -name 'mapping.txt' -delete
+          test "$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          notes="Camera Testing $version (preview). APK: armeabi-v7a, arm64-v8a, x86_64 và universal. Flutter không có engine Android x86 32-bit nên không có APK x86 giả. File iOS Camera-Testing-preview.ipa chỉ đính kèm khi job iOS tạo được file thật; thiếu credential iOS thì không giả file."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --prerelease --title "Camera Testing $version preview" --notes "$notes"
+          else
+            gh release create "$tag" release-assets/* --prerelease --title "Camera Testing $version preview" --notes "$notes"
+          fi
