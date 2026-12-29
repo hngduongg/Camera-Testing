@@ -1,0 +1,203 @@
+version: 2.1
+
+# Camera Testing (com.dart.camera.testing) - CircleCI của tài khoản
+# đăng nhập email/tổ chức The First Collection, để dành dùng từ tốn.
+# Mặc định environment=none nên push không chạy build; Hoàng chạy tay
+# Trigger Pipeline và chọn preview hoặc development. Artifact chỉ ở
+# CircleCI, không tự đăng GitHub Release và không dùng token GitHub.
+parameters:
+  environment:
+    type: enum
+    enum: [none, preview, development]
+    default: none
+
+commands:
+  install-flutter:
+    steps:
+      - run:
+          name: Cài Flutter stable
+          command: |
+            set -euo pipefail
+            if [ ! -d "$HOME/flutter/.git" ]; then
+              git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+            fi
+            echo 'export PATH="$HOME/flutter/bin:$PATH"' >> "$BASH_ENV"
+            export PATH="$HOME/flutter/bin:$PATH"
+            flutter --version
+  flutter-checks:
+    steps:
+      - run:
+          name: Flutter pub get, analyze, test
+          command: |
+            set -euo pipefail
+            flutter pub get
+            flutter analyze
+            flutter test
+  prepare-android-testing-signing:
+    steps:
+      - run:
+          name: Kiểm tra và nạp khoá ký Android test
+          command: |
+            set -euo pipefail
+            for name in CAMERA_TESTING_ANDROID_KEYSTORE_BASE64 CAMERA_TESTING_ANDROID_KEYSTORE_PASSWORD CAMERA_TESTING_ANDROID_KEY_ALIAS CAMERA_TESTING_ANDROID_KEY_PASSWORD; do
+              eval "value=\${$name:-}"
+              if [ -z "$value" ]; then echo "Thiếu secret $name; dừng preview, không ký debug thay thế."; exit 1; fi
+            done
+            printf '%s' "$CAMERA_TESTING_ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/camera-testing.keystore
+            echo 'export CAMERA_TESTING_ANDROID_KEYSTORE_PATH=/tmp/camera-testing.keystore' >> "$BASH_ENV"
+  prepare-ios-signing:
+    parameters:
+      prefix:
+        type: string
+      method:
+        type: string
+    steps:
+      - run:
+          name: Kiểm tra và cài chứng chỉ/profile iOS
+          command: |
+            set -euo pipefail
+            prefix="<< parameters.prefix >>"
+            cert_var="CAMERA_TESTING_IOS_${prefix}_CERTIFICATE_BASE64"
+            cert_password_var="CAMERA_TESTING_IOS_${prefix}_CERTIFICATE_PASSWORD"
+            profile_var="CAMERA_TESTING_IOS_${prefix}_PROVISIONING_PROFILE_BASE64"
+            profile_name_var="CAMERA_TESTING_IOS_${prefix}_PROVISIONING_PROFILE_NAME"
+            for name in "$cert_var" "$cert_password_var" "$profile_var" "$profile_name_var" CAMERA_TESTING_IOS_TEAM_ID; do
+              eval "value=\${$name:-}"
+              if [ -z "$value" ]; then echo "Thiếu secret iOS $name; dừng, không giả IPA."; exit 1; fi
+            done
+            eval "cert_base64=\${$cert_var}"
+            eval "cert_password=\${$cert_password_var}"
+            eval "profile_base64=\${$profile_var}"
+            eval "profile_name=\${$profile_name_var}"
+            printf '%s' "$cert_base64" | base64 --decode > /tmp/camera-testing-ios.p12
+            printf '%s' "$profile_base64" | base64 --decode > /tmp/camera-testing-ios.mobileprovision
+            security create-keychain -p camera-testing-ci /tmp/camera-testing-ci.keychain-db
+            security set-keychain-settings -lut 21600 /tmp/camera-testing-ci.keychain-db
+            security unlock-keychain -p camera-testing-ci /tmp/camera-testing-ci.keychain-db
+            security import /tmp/camera-testing-ios.p12 -P "$cert_password" -A -t cert -f pkcs12 -k /tmp/camera-testing-ci.keychain-db
+            security list-keychain -d user -s /tmp/camera-testing-ci.keychain-db login.keychain-db
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            profile_uuid=$(security cms -D -i /tmp/camera-testing-ios.mobileprovision | plutil -extract UUID raw -)
+            cp /tmp/camera-testing-ios.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/$profile_uuid.mobileprovision"
+            cat > /tmp/ExportOptions.plist <<PLIST
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>
+              <key>method</key><string><< parameters.method >></string>
+              <key>signingStyle</key><string>manual</string>
+              <key>teamID</key><string>$CAMERA_TESTING_IOS_TEAM_ID</string>
+              <key>provisioningProfiles</key><dict>
+                <key>com.dart.camera.testing</key><string>$profile_name</string>
+              </dict>
+            </dict></plist>
+            PLIST
+
+executors:
+  android-executor:
+    docker:
+      - image: cimg/android:2024.11.1
+    resource_class: medium
+  ios-executor:
+    macos:
+      xcode: "27.1.0"
+    resource_class: m4pro.medium
+
+jobs:
+  android-preview:
+    executor: android-executor
+    steps:
+      - checkout
+      - install-flutter
+      - flutter-checks
+      - prepare-android-testing-signing
+      - run:
+          name: Build Android preview theo ABI kèm universal, ký khoá test
+          command: |
+            set -euo pipefail
+            flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64,android-x64
+            flutter build apk --release --target-platform android-arm,android-arm64,android-x64
+            mkdir -p release-assets
+            cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-assets/Camera-Testing-preview-armeabi-v7a.apk
+            cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/Camera-Testing-preview-arm64-v8a.apk
+            cp build/app/outputs/flutter-apk/app-x86_64-release.apk release-assets/Camera-Testing-preview-x86_64.apk
+            cp build/app/outputs/flutter-apk/app-release.apk release-assets/Camera-Testing-preview-universal.apk
+            find release-assets -name 'mapping.txt' -delete
+      - store_artifacts:
+          path: release-assets
+          destination: camera-testing-android-preview-apk
+  ios-preview:
+    executor: ios-executor
+    steps:
+      - checkout
+      - install-flutter
+      - flutter-checks
+      - prepare-ios-signing:
+          prefix: PREVIEW
+          method: ad-hoc
+      - run:
+          name: Build iOS preview IPA
+          command: |
+            set -euo pipefail
+            flutter precache --ios
+            flutter build ipa --release --export-options-plist=/tmp/ExportOptions.plist
+            mkdir -p release-assets
+            ipa="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+            test -n "$ipa"
+            cp "$ipa" release-assets/Camera-Testing-preview.ipa
+      - store_artifacts:
+          path: release-assets/Camera-Testing-preview.ipa
+          destination: camera-testing-ios-preview-ipa
+  android-development:
+    executor: android-executor
+    steps:
+      - checkout
+      - install-flutter
+      - flutter-checks
+      - run:
+          name: Build Android development theo ABI kèm universal
+          command: |
+            set -euo pipefail
+            flutter build apk --debug --split-per-abi --target-platform android-arm,android-arm64,android-x64
+            flutter build apk --debug --target-platform android-arm,android-arm64,android-x64
+            mkdir -p release-assets
+            cp build/app/outputs/flutter-apk/app-armeabi-v7a-debug.apk release-assets/Camera-Testing-development-armeabi-v7a.apk
+            cp build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk release-assets/Camera-Testing-development-arm64-v8a.apk
+            cp build/app/outputs/flutter-apk/app-x86_64-debug.apk release-assets/Camera-Testing-development-x86_64.apk
+            cp build/app/outputs/flutter-apk/app-debug.apk release-assets/Camera-Testing-development-universal.apk
+            find release-assets -name 'mapping.txt' -delete
+      - store_artifacts:
+          path: release-assets
+          destination: camera-testing-android-development-apk
+  ios-development:
+    executor: ios-executor
+    steps:
+      - checkout
+      - install-flutter
+      - flutter-checks
+      - run:
+          name: Build iOS development simulator debug không ký
+          command: |
+            set -euo pipefail
+            flutter precache --ios
+            flutter build ios --debug --simulator --no-codesign
+            mkdir -p release-assets
+            ditto -c -k --sequesterRsrc --keepParent build/ios/iphonesimulator/Runner.app release-assets/Camera-Testing-development-simulator.zip
+      - store_artifacts:
+          path: release-assets/Camera-Testing-development-simulator.zip
+          destination: camera-testing-ios-development-simulator
+
+workflows:
+  preview:
+    when:
+      equal: [preview, << pipeline.parameters.environment >>]
+    jobs:
+      - android-preview:
+          context: [camera-testing-preview]
+      - ios-preview:
+          context: [camera-testing-preview]
+  development:
+    when:
+      equal: [development, << pipeline.parameters.environment >>]
+    jobs:
+      - android-development
+      - ios-development

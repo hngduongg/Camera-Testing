@@ -1,0 +1,88 @@
+name: Camera Testing Development
+
+# Chỉ chạy tay bằng workflow_dispatch trên Expo hoặc lệnh eas workflow:run.
+# Project Flutter dùng builder gradle/xcode chính thức cho app không dùng
+# cấu hình JS; không cần eas.json/package.json/app config cho hai builder này.
+# Hoàng cần tạo/liên kết project trên expo.dev và nhập signing credentials
+# test cho com.dart.camera.testing trước preview. Không có project ID
+# trong repo. Artifact chỉ ở Expo, không tự đăng GitHub Release.
+on:
+  workflow_dispatch:
+
+jobs:
+  android-development:
+    name: Android Development debug APK
+    type: build
+    environment: development
+    params:
+      platform: android
+      builder: gradle
+      distribution: internal
+      credentials: none
+      app_identifier: com.dart.camera.testing
+      project_directory: android
+      gradle_command: ":app:assembleDebug -Ptarget-platform=android-arm,android-arm64,android-x64"
+      application_archive_path: "/build/app/outputs/apk/debug/*.apk"
+      auto_increment: false
+      message: Camera Testing development Android debug APK
+      hooks:
+        after_checkout:
+          - name: Cài Flutter stable và kiểm tra Dart
+            run: |
+              set -euo pipefail
+              if [ ! -d "$HOME/flutter/.git" ]; then
+                git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+              fi
+              export PATH="$HOME/flutter/bin:$PATH"
+              flutter --version
+              flutter pub get
+              flutter analyze
+              flutter test
+              flutter precache --android
+              mkdir -p android
+              {
+                echo "flutter.sdk=$HOME/flutter"
+                echo "sdk.dir=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+              } > android/local.properties
+  ios-development:
+    name: iOS Development
+    type: build
+    environment: development
+    params:
+      platform: ios
+      builder: xcode
+      distribution: simulator
+      app_identifier: com.dart.camera.testing
+      project_directory: ios
+      xcode_project_file: Runner.xcworkspace
+      xcode_scheme: Runner
+      xcode_configuration: Debug
+      auto_increment: false
+      message: Camera Testing development iOS
+      hooks:
+        after_checkout:
+          - name: Cài Flutter stable và kiểm tra Dart
+            run: |
+              set -euo pipefail
+              if [ ! -d "$HOME/flutter/.git" ]; then
+                git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+              fi
+              export PATH="$HOME/flutter/bin:$PATH"
+              flutter --version
+              flutter pub get
+              flutter analyze
+              flutter test
+              flutter precache --ios
+              mkdir -p ios/Flutter
+              cat > ios/Flutter/Generated.xcconfig <<XCCONFIG
+              FLUTTER_ROOT=$HOME/flutter
+              FLUTTER_APPLICATION_PATH=$(pwd)
+              FLUTTER_TARGET=lib/main.dart
+              FLUTTER_BUILD_DIR=build
+              FLUTTER_BUILD_NAME=0.1.0-testing
+              FLUTTER_BUILD_NUMBER=1
+              DART_OBFUSCATION=false
+              TRACK_WIDGET_CREATION=true
+              TREE_SHAKE_ICONS=false
+              PACKAGE_CONFIG=.dart_tool/package_config.json
+              XCCONFIG

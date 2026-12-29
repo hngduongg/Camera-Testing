@@ -1,0 +1,5 @@
+include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    # Giữ nguyên bộ quy tắc khuyến nghị của flutter_lints.

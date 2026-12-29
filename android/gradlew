@@ -1,0 +1,15 @@
+#!/bin/sh
+# Chạy Gradle Wrapper đi kèm project. Cần JDK 17 trở lên trong JAVA_HOME
+# hoặc lệnh java trong PATH.
+set -eu
+APP_HOME=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    JAVA_CMD="$JAVA_HOME/bin/java"
+else
+    JAVA_CMD=$(command -v java || true)
+fi
+if [ -z "${JAVA_CMD:-}" ]; then
+    echo "Không tìm thấy Java. Hãy cài JDK 17 trở lên và đặt JAVA_HOME." >&2
+    exit 1
+fi
+exec "$JAVA_CMD" -jar "$APP_HOME/gradle/wrapper/gradle-wrapper.jar" "$@"
